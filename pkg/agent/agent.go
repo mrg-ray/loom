@@ -4190,6 +4190,9 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		}
 
 		a.dispatchBatch(ctx, session, llmResp.ToolCalls, st)
+		addUsage(&turnUsage, st.waitUsage)
+		addUsage(&unbilled, st.waitUsage)
+		turnCalls += st.waitCalls
 
 		// Drain buffered text_body sidecars from this batch AFTER every
 		// tool_result is in place. Order within the batch preserved so a
@@ -4280,6 +4283,8 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 // and writes: whole-loop budgets and records by pointer, per-batch dedup,
 // per-batch sidecar buffer, and the span/counters the body's events cite.
 type batchState struct {
+	waitUsage  Usage
+	waitCalls  int
 	span       *observability.Span
 	turnCount  int
 	batchLen   int
@@ -4436,6 +4441,8 @@ func (a *Agent) dispatchOneCall(ctx Context, session *Session, toolCall ToolCall
 // ends. intentErr is set when the call's intent could not be recorded; the
 // call must then not run, and settleCall commits its error row.
 type preparedCall struct {
+	waitUsage Usage
+	waitCalls int
 	call      ToolCall
 	index     int
 	dedupKey  string
@@ -4621,6 +4628,10 @@ func (a *Agent) runCall(ctx Context, pc *preparedCall, sessionID string) (*shutt
 	if !pc.noProjection {
 		callCtx = withAdvertisedProjection(ctx, pc.projection)
 	}
+	if pc.call.Name == "shell_execute" {
+		// Admission and validation still happen before the tool opts into waiting.
+		callCtx = &waitableCallContext{Context: callCtx, values: shuttle.WithWaitDecision(callCtx, a.toolWaitDecision(ctx.Session(), pc))}
+	}
 	return a.runTool(callCtx, pc.call.Name, pc.call.Input, sessionID)
 }
 
@@ -4639,6 +4650,8 @@ func (a *Agent) settleCall(ctx Context, session *Session, pc *preparedCall, st *
 	i := pc.index
 	toolSpan := pc.toolSpan
 
+	addUsage(&st.waitUsage, pc.waitUsage)
+	st.waitCalls += pc.waitCalls
 	a.settleExecution(ctx, session.ID, toolCall.Name, toolCall.Input, result, err)
 	a.recordToolResult(ctx, session.ID, st.stepIndex, i, toolCall.ID, result, err)
 
