@@ -320,3 +320,52 @@ func TestDetach_LoomShellWaitsPastItsOwnTimeout(t *testing.T) {
 	assert.Contains(t, strings.Join(rows[1:], "\n"), "finished", "the wait brings the real result")
 	assert.NotContains(t, strings.Join(rows, "\n"), "TIMEOUT")
 }
+
+// The model may wait at most three times: a call still running at the limit of
+// the third wait is stopped, and its handle is gone.
+func TestDetach_StoppedAfterThreeWaits(t *testing.T) {
+	st := &sleepTool{name: "long", d: 5 * time.Second}
+	wait := func(id string) func([]string) *llmtypes.LLMResponse {
+		return func([]string) *llmtypes.LLMResponse { return call(id, runningCallName, handleAct("wait")) }
+	}
+	llm := &stepLLM{steps: []func([]string) *llmtypes.LLMResponse{
+		func([]string) *llmtypes.LLMResponse { return call("c1", "long", nil) },
+		wait("c2"), wait("c3"), wait("c4"), wait("c5"),
+	}}
+	ag := detachAgent(t, llm, detachSleepTool{st})
+	_, err := ag.Chat(context.Background(), "det-three", "go")
+	require.NoError(t, err)
+
+	rows := rowTexts(t, ag, "det-three")
+	require.Len(t, rows, 5)
+	assert.Contains(t, rows[0], "3 of 3 waits left")
+	assert.Contains(t, rows[1], "2 of 3 waits left")
+	assert.Contains(t, rows[2], "1 of 3 waits left")
+	assert.Contains(t, rows[3], "was stopped: still running after", "the third wait reaches the limit: stopped")
+	assert.Contains(t, rows[3], "3 waits, the most allowed")
+	assert.Contains(t, rows[4], "no running call r-1")
+	assert.True(t, st.killed.Load(), "the call was cancelled")
+}
+
+// Killing Loom's own shell is reported as a kill, not as a timeout.
+func TestDetach_LoomShellKillIsNotATimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sleep")
+	}
+	sh := builtin.NewShellExecuteTool("")
+	in := map[string]interface{}{"command": "sleep 30", "timeout_seconds": float64(1)}
+	llm := &stepLLM{steps: []func([]string) *llmtypes.LLMResponse{
+		func([]string) *llmtypes.LLMResponse { return call("c1", "shell_execute", in) },
+		func([]string) *llmtypes.LLMResponse { return call("c2", runningCallName, handleAct("kill")) },
+	}}
+	ag := detachAgent(t, llm, sh)
+	began := time.Now()
+	_, err := ag.Chat(context.Background(), "det-loomkill", "go")
+	require.NoError(t, err)
+	assert.Less(t, time.Since(began), 10*time.Second)
+	rows := rowTexts(t, ag, "det-loomkill")
+	require.Len(t, rows, 2)
+	assert.Contains(t, rows[1], "Call r-1 (shell_execute) was killed")
+	assert.Contains(t, rows[1], `"timed_out":false`)
+	assert.NotContains(t, rows[1], "TIMEOUT")
+}
