@@ -60,4 +60,6 @@ func TestShellSupervisedRunsNoClockOfItsOwn(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, r.Success)
 	assert.Less(t, time.Since(began), 3*time.Second, "cancelling the context kills the command")
+	assert.Equal(t, "STOPPED", r.Error.Code, "a stop is not reported as a timeout")
+	assert.Equal(t, false, r.Data.(map[string]interface{})["timed_out"])
 }

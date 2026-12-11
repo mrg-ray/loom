@@ -631,6 +631,7 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 	// Wait for completion, timeout, cancellation or output overflow.
 	var waitErr error
 	timedOut := false
+	stopped := false // the agent stopped a supervised call: not a timeout
 
 	var timerC <-chan time.Time
 	if !supervised {
@@ -683,6 +684,7 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 	case <-ctx.Done():
 		// Parent context cancelled
 		timedOut = true
+		stopped = supervised
 		stop()
 	case <-overflow:
 		stop()
@@ -772,21 +774,25 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 
 	// Handle timeout
 	if timedOut {
+		failure := &shuttle.Error{
+			Code:       "TIMEOUT",
+			Message:    fmt.Sprintf("Command execution timeout after %d seconds", timeoutSeconds),
+			Suggestion: "Increase timeout_seconds or optimize the command",
+			Retryable:  false,
+		}
+		if stopped {
+			failure = &shuttle.Error{Code: "STOPPED", Message: "Command stopped on request"}
+		}
 		return &shuttle.Result{
 			Success: false,
-			Error: &shuttle.Error{
-				Code:       "TIMEOUT",
-				Message:    fmt.Sprintf("Command execution timeout after %d seconds", timeoutSeconds),
-				Suggestion: "Increase timeout_seconds or optimize the command",
-				Retryable:  false,
-			},
+			Error:   failure,
 			Data: map[string]interface{}{
 				"stdout":      stdout,
 				"stderr":      stderr,
 				"exit_code":   -1,
 				"shell":       actualShellType,
 				"working_dir": cleanWorkingDir,
-				"timed_out":   true,
+				"timed_out":   !stopped,
 				"jail":        jailData(jailResult),
 			},
 			ExecutionTimeMs: time.Since(start).Milliseconds(),

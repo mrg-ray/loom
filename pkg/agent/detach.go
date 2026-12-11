@@ -16,10 +16,13 @@ import (
 // waiting: the model gets a handle on it, and its next reply chooses, through
 // running_call, to wait for it or to kill it. A reply that does neither, or the
 // end of the turn, starts the grace period, after which the call is cancelled.
+// The model may wait at most maxWaits times: a call still running at the
+// limit of the last wait is stopped.
 
 const (
 	runningCallName    = "running_call"
 	defaultDetachGrace = 60 * time.Second
+	maxWaits           = 3
 	killConfirmWait    = 2 * time.Second
 )
 
@@ -34,6 +37,7 @@ type detachedCall struct {
 	cancel  context.CancelFunc
 	tool    string
 	limit   time.Duration // the call's own limit; each wait runs this long again
+	waits   int           // waits the model has taken on it
 	started time.Time
 	busy    bool        // a wait or kill on it is in progress
 	grace   *time.Timer // armed when a reply leaves the handle unanswered
@@ -216,6 +220,9 @@ func (a *Agent) awaitHandle(sid string, h *detachedCall, id string) (*shuttle.Re
 	case <-limit.C:
 		if id == "" {
 			id = a.handles.put(sid, h)
+		} else if h.waits >= maxWaits {
+			return a.stopHandle(sid, id, h, fmt.Sprintf("Call %s (%s) was stopped: still running after %s and %d waits, the most allowed.",
+				id, h.tool, time.Since(h.started).Round(time.Second), maxWaits))
 		} else {
 			a.handles.release(sid, id)
 		}
@@ -224,10 +231,12 @@ func (a *Agent) awaitHandle(sid string, h *detachedCall, id string) (*shuttle.Re
 }
 
 func (a *Agent) stillRunning(id string, h *detachedCall) *shuttle.Result {
+	left := maxWaits - h.waits
 	msg := fmt.Sprintf("Call %s (%s) is still running after %s; it keeps running in the background. "+
-		"Choose now with %s: action \"wait\" to wait for its result, or action \"kill\" to stop it. "+
+		"Choose now with %s: action \"wait\" to wait up to %s more for its result (%d of %d waits left; "+
+		"still running after the last, it is stopped), or action \"kill\" to stop it. "+
 		"If your next reply does neither, it is stopped %s later. Do not start it again.",
-		id, h.tool, time.Since(h.started).Round(time.Second), runningCallName, a.detachGrace())
+		id, h.tool, time.Since(h.started).Round(time.Second), runningCallName, h.limit, left, maxWaits, a.detachGrace())
 	return &shuttle.Result{
 		Success:  true,
 		Data:     msg,
@@ -247,15 +256,21 @@ func (a *Agent) runRunningCall(sid string, input map[string]interface{}) (*shutt
 		return errResult("NO_RUNNING_CALL", err.Error()), nil
 	}
 	if action == "wait" {
+		h.waits++
 		return a.awaitHandle(sid, h, id)
 	}
+	return a.stopHandle(sid, id, h, fmt.Sprintf("Call %s (%s) was killed.", id, h.tool))
+}
+
+// stopHandle cancels the call, drops its handle and reports msg with the
+// call's output up to the stop.
+func (a *Agent) stopHandle(sid, id string, h *detachedCall, msg string) (*shuttle.Result, error) {
 	h.cancel()
 	defer a.handles.drop(sid, id)
 	select {
 	case o := <-h.res:
-		msg := fmt.Sprintf("Call %s (%s) was killed.", id, h.tool)
 		if o.result != nil && o.result.Data != nil {
-			msg += fmt.Sprintf(" Its output up to the kill: %s", renderData(o.result.Data))
+			msg += fmt.Sprintf(" Its output up to the stop: %s", renderData(o.result.Data))
 		}
 		return &shuttle.Result{Success: true, Data: msg, Metadata: map[string]interface{}{"status": "killed", "call_id": id}}, nil
 	case <-time.After(killConfirmWait):
