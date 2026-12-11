@@ -952,6 +952,9 @@ func (a *Agent) advertisedTools(session *Session) []shuttle.Tool {
 
 	out = a.applySkillExcludedTools(out, session)
 	out = a.applyPermissionToolFilter(out)
+	if open := a.handles.open(sessionID); len(open) > 0 {
+		out = append(out, runningCallTool{open: open})
+	}
 
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Name() < out[j].Name()
@@ -3165,6 +3168,9 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 
 	session := ctx.Session()
 
+	// However the turn ends, a handle still open starts its grace period.
+	defer a.handles.arm(session.ID, nil, a.detachGrace())
+
 	// folds records the in-loop folds this turn committed; a turn that ends
 	// with a response reports them in Response.Metadata["auto_compaction"].
 	var folds foldNotice
@@ -3974,10 +3980,9 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 			batchIDCount:       batchIDCount,
 		}
 
+		// A reply that does not act on an open handle starts its grace period.
+		a.handles.arm(session.ID, answeredHandles(llmResp.ToolCalls), a.detachGrace())
 		a.dispatchBatch(ctx, session, llmResp.ToolCalls, st)
-		addUsage(&turnUsage, st.waitUsage)
-		addUsage(&unbilled, st.waitUsage)
-		turnCalls += st.waitCalls
 
 		// Drain buffered text_body sidecars from this batch AFTER every
 		// tool_result is in place. Order within the batch preserved so a
@@ -4068,8 +4073,6 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 // and writes: whole-loop budgets and records by pointer, per-batch dedup,
 // per-batch sidecar buffer, and the span/counters the body's events cite.
 type batchState struct {
-	waitUsage  Usage
-	waitCalls  int
 	span       *observability.Span
 	turnCount  int
 	batchLen   int
@@ -4226,8 +4229,6 @@ func (a *Agent) dispatchOneCall(ctx Context, session *Session, toolCall ToolCall
 // ends. intentErr is set when the call's intent could not be recorded; the
 // call must then not run, and settleCall commits its error row.
 type preparedCall struct {
-	waitUsage Usage
-	waitCalls int
 	call      ToolCall
 	index     int
 	dedupKey  string
@@ -4280,7 +4281,10 @@ func (a *Agent) prepareCall(ctx Context, session *Session, toolCall ToolCall, i 
 
 	// Deduplication: compute canonical key from tool name + sorted JSON input
 	dedupKey := toolCall.Name + "|" + canonicalJSON(toolCall.Input)
-	if cachedResult, ok := st.turnDedup[dedupKey]; ok {
+	if toolCall.Name == runningCallName {
+		dedupKey = "" // every wait or kill acts on the handle as it is now
+	}
+	if cachedResult, ok := st.turnDedup[dedupKey]; ok && dedupKey != "" {
 		a.appendMessage(ctx, session, Message{
 			Role:       "tool",
 			Content:    a.formatToolResult(ctx, session.ID, toolCall.Name, cachedResult, nil) + "\n(deduplicated — reused result from identical call in this turn)",
@@ -4413,9 +4417,11 @@ func (a *Agent) runCall(ctx Context, pc *preparedCall, sessionID string) (*shutt
 	if !pc.noProjection {
 		callCtx = withAdvertisedProjection(ctx, pc.projection)
 	}
-	if pc.call.Name == "shell_execute" {
-		// Admission and validation still happen before the tool opts into waiting.
-		callCtx = &waitableCallContext{Context: callCtx, values: shuttle.WithWaitDecision(callCtx, a.toolWaitDecision(ctx.Session(), pc))}
+	if pc.call.Name == runningCallName {
+		return a.runRunningCall(sessionID, pc.call.Input)
+	}
+	if a.detachable(pc.call.Name) {
+		return a.runDetached(callCtx, pc, sessionID)
 	}
 	return a.runTool(callCtx, pc.call.Name, pc.call.Input, sessionID)
 }
@@ -4435,8 +4441,6 @@ func (a *Agent) settleCall(ctx Context, session *Session, pc *preparedCall, st *
 	i := pc.index
 	toolSpan := pc.toolSpan
 
-	addUsage(&st.waitUsage, pc.waitUsage)
-	st.waitCalls += pc.waitCalls
 	a.settleExecution(ctx, session.ID, toolCall.Name, toolCall.Input, result, err)
 	a.recordToolResult(ctx, session.ID, st.stepIndex, i, toolCall.ID, result, err)
 

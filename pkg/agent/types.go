@@ -75,6 +75,10 @@ type Agent struct {
 	// Tool executor
 	executor *shuttle.Executor
 
+	// handles holds the calls of detachable tools still running past the
+	// time limit, by session (detach.go).
+	handles handleStore
+
 	// Permission checker for tool execution
 	permissionChecker *shuttle.PermissionChecker
 
@@ -387,6 +391,15 @@ type Config struct {
 
 	// MaxToolExecutions is the maximum number of tool executions per conversation
 	MaxToolExecutions int
+
+	// DetachAfter is how long a call of a detachable tool (shuttle.Detachable)
+	// runs before the model gets a handle on it instead of its result. Zero
+	// means 270s; negative turns detaching off.
+	DetachAfter time.Duration
+
+	// DetachGrace is how long a handle the model's reply left unanswered keeps
+	// running before it is cancelled. Zero or negative means 60s.
+	DetachGrace time.Duration
 
 	// MaxIterations caps tool calls executed per single LLM response (per-turn).
 	// When the LLM emits more tool calls than this limit in one response, only
