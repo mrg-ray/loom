@@ -4420,8 +4420,8 @@ func (a *Agent) runCall(ctx Context, pc *preparedCall, sessionID string) (*shutt
 	if pc.call.Name == runningCallName {
 		return a.runRunningCall(sessionID, pc.call.Input)
 	}
-	if a.detachable(pc.call.Name) {
-		return a.runDetached(callCtx, pc, sessionID)
+	if limit := a.callLimit(pc.call.Name, pc.call.Input); limit > 0 {
+		return a.runDetached(callCtx, pc, sessionID, limit)
 	}
 	return a.runTool(callCtx, pc.call.Name, pc.call.Input, sessionID)
 }

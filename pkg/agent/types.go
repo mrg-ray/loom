@@ -392,11 +392,6 @@ type Config struct {
 	// MaxToolExecutions is the maximum number of tool executions per conversation
 	MaxToolExecutions int
 
-	// DetachAfter is how long a call of a detachable tool (shuttle.Detachable)
-	// runs before the model gets a handle on it instead of its result. Zero
-	// means 270s; negative turns detaching off.
-	DetachAfter time.Duration
-
 	// DetachGrace is how long a handle the model's reply left unanswered keeps
 	// running before it is cancelled. Zero or negative means 60s.
 	DetachGrace time.Duration
