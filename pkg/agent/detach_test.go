@@ -17,6 +17,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,7 @@ import (
 
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
 	"github.com/teradata-labs/loom/pkg/shuttle"
+	"github.com/teradata-labs/loom/pkg/shuttle/builtin"
 )
 
 // sleepTool sleeps for d, or until its context is cancelled.
@@ -54,10 +56,16 @@ func (s *sleepTool) Execute(ctx context.Context, _ map[string]interface{}) (*shu
 	}
 }
 
-// detachSleepTool is a sleepTool that opts in.
+// detachSleepTool is a sleepTool that opts in. Its limit is the call's
+// "limit_ms" parameter, else 100ms.
 type detachSleepTool struct{ *sleepTool }
 
-func (detachSleepTool) Detachable() bool { return true }
+func (detachSleepTool) Limit(in map[string]interface{}) time.Duration {
+	if v, ok := in["limit_ms"].(float64); ok {
+		return time.Duration(v) * time.Millisecond
+	}
+	return 100 * time.Millisecond
+}
 
 // stepLLM replies with steps in order, each given the advertised tool names;
 // a step may block to stand for a model's thinking time.
@@ -104,7 +112,6 @@ func detachAgent(t *testing.T, llm *stepLLM, tools ...shuttle.Tool) *Agent {
 	cfg := DefaultConfig()
 	cfg.PatternConfig = DefaultPatternConfig()
 	cfg.PatternConfig.UseLLMClassifier = false
-	cfg.DetachAfter = 100 * time.Millisecond
 	cfg.DetachGrace = 150 * time.Millisecond
 	ag := NewAgent(&mockBackend{}, llm, WithConfig(cfg))
 	for _, tl := range tools {
@@ -257,4 +264,59 @@ func TestDetach_UnknownHandle(t *testing.T) {
 	rows := rowTexts(t, ag, "det-none")
 	require.Len(t, rows, 1)
 	assert.True(t, strings.Contains(rows[0], "no running call r-1"), rows[0])
+}
+
+// The clock is the call's own limit: a call that finishes inside it returns
+// its result with no handle; a limit of zero leaves the call unsupervised.
+func TestDetach_TheClockIsTheCallsOwnLimit(t *testing.T) {
+	inside := detachSleepTool{&sleepTool{name: "own", d: 200 * time.Millisecond}}
+	llm := &stepLLM{steps: []func([]string) *llmtypes.LLMResponse{
+		func([]string) *llmtypes.LLMResponse {
+			return call("c1", "own", map[string]interface{}{"limit_ms": float64(1000)})
+		},
+	}}
+	ag := detachAgent(t, llm, inside)
+	_, err := ag.Chat(context.Background(), "det-own", "go")
+	require.NoError(t, err)
+	rows := rowTexts(t, ag, "det-own")
+	require.Len(t, rows, 1)
+	assert.Contains(t, rows[0], "slept own", "200ms inside a 1s limit: the result, no handle")
+	assert.True(t, inside.sawDet.Load(), "the call ran supervised")
+
+	off := detachSleepTool{&sleepTool{name: "off", d: 200 * time.Millisecond}}
+	llm2 := &stepLLM{steps: []func([]string) *llmtypes.LLMResponse{
+		func([]string) *llmtypes.LLMResponse {
+			return call("c1", "off", map[string]interface{}{"limit_ms": float64(0)})
+		},
+	}}
+	ag2 := detachAgent(t, llm2, off)
+	_, err = ag2.Chat(context.Background(), "det-off", "go")
+	require.NoError(t, err)
+	rows = rowTexts(t, ag2, "det-off")
+	require.Len(t, rows, 1)
+	assert.Contains(t, rows[0], "slept off")
+	assert.False(t, off.sawDet.Load(), "limit zero: not supervised")
+}
+
+// Loom's own shell, end to end: at its own timeout_seconds the model gets the
+// choice, and a wait brings the command's real result.
+func TestDetach_LoomShellWaitsPastItsOwnTimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sleep")
+	}
+	sh := builtin.NewShellExecuteTool("")
+	in := map[string]interface{}{"command": "sleep 2; echo finished", "timeout_seconds": float64(1)}
+	llm := &stepLLM{steps: []func([]string) *llmtypes.LLMResponse{
+		func([]string) *llmtypes.LLMResponse { return call("c1", "shell_execute", in) },
+		func([]string) *llmtypes.LLMResponse { return call("c2", runningCallName, handleAct("wait")) },
+		func([]string) *llmtypes.LLMResponse { return call("c3", runningCallName, handleAct("wait")) },
+	}}
+	ag := detachAgent(t, llm, sh)
+	_, err := ag.Chat(context.Background(), "det-loomshell", "go")
+	require.NoError(t, err)
+	rows := rowTexts(t, ag, "det-loomshell")
+	require.GreaterOrEqual(t, len(rows), 2)
+	assert.Contains(t, rows[0], "Call r-1 (shell_execute) is still running", "at its own 1s limit")
+	assert.Contains(t, strings.Join(rows[1:], "\n"), "finished", "the wait brings the real result")
+	assert.NotContains(t, strings.Join(rows, "\n"), "TIMEOUT")
 }
