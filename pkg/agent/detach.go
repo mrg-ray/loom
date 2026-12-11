@@ -12,14 +12,13 @@ import (
 )
 
 // A call of a tool that opts in (shuttle.Detachable) runs in its own goroutine.
-// When it reaches the time limit it is not killed and the model is not kept
+// When it reaches its own time limit (Detachable.Limit) it is not killed and the model is not kept
 // waiting: the model gets a handle on it, and its next reply chooses, through
 // running_call, to wait for it or to kill it. A reply that does neither, or the
 // end of the turn, starts the grace period, after which the call is cancelled.
 
 const (
 	runningCallName    = "running_call"
-	defaultDetachAfter = 270 * time.Second
 	defaultDetachGrace = 60 * time.Second
 	killConfirmWait    = 2 * time.Second
 )
@@ -34,6 +33,7 @@ type detachedCall struct {
 	res     chan callOutcome // buffered: the call's goroutine never blocks on it
 	cancel  context.CancelFunc
 	tool    string
+	limit   time.Duration // the call's own limit; each wait runs this long again
 	started time.Time
 	busy    bool        // a wait or kill on it is in progress
 	grace   *time.Timer // armed when a reply leaves the handle unanswered
@@ -152,13 +152,6 @@ func answeredHandles(calls []ToolCall) map[string]bool {
 	return out
 }
 
-func (a *Agent) detachAfter() time.Duration {
-	if a.config.DetachAfter == 0 {
-		return defaultDetachAfter
-	}
-	return a.config.DetachAfter
-}
-
 func (a *Agent) detachGrace() time.Duration {
 	if a.config.DetachGrace <= 0 {
 		return defaultDetachGrace
@@ -166,17 +159,21 @@ func (a *Agent) detachGrace() time.Duration {
 	return a.config.DetachGrace
 }
 
-// detachable reports whether a call of the named tool runs detached.
-func (a *Agent) detachable(name string) bool {
-	if a.detachAfter() < 0 || a.tools == nil || a.executor == nil {
-		return false
+// callLimit is the own time limit of a call of a tool that opts in, or zero
+// when the call is not supervised.
+func (a *Agent) callLimit(name string, input map[string]interface{}) time.Duration {
+	if a.tools == nil || a.executor == nil {
+		return 0
 	}
 	t, ok := a.tools.Get(a.executor.CanonicalToolName(name))
 	if !ok {
-		return false
+		return 0
 	}
 	d, ok := t.(shuttle.Detachable)
-	return ok && d.Detachable()
+	if !ok {
+		return 0
+	}
+	return d.Limit(input)
 }
 
 // cancelCallContext is the agent Context of a detached call: the agent's
@@ -192,11 +189,11 @@ func (c *cancelCallContext) Deadline() (time.Time, bool) { return c.std.Deadline
 func (c *cancelCallContext) Value(key any) any           { return c.std.Value(key) }
 
 // runDetached runs the call in its own goroutine and returns its result, or a
-// handle on it when it is still running at the time limit.
-func (a *Agent) runDetached(ctx Context, pc *preparedCall, sid string) (*shuttle.Result, error) {
+// handle on it when it is still running at its own limit.
+func (a *Agent) runDetached(ctx Context, pc *preparedCall, sid string, limit time.Duration) (*shuttle.Result, error) {
 	std, cancel := context.WithCancel(shuttle.WithDetached(ctx))
 	cctx := &cancelCallContext{Context: ctx, std: std}
-	h := &detachedCall{res: make(chan callOutcome, 1), cancel: cancel, tool: pc.call.Name, started: time.Now()}
+	h := &detachedCall{res: make(chan callOutcome, 1), cancel: cancel, tool: pc.call.Name, limit: limit, started: time.Now()}
 	go func() {
 		r, err := a.runTool(cctx, pc.call.Name, pc.call.Input, sid)
 		h.res <- callOutcome{r, err}
@@ -204,10 +201,10 @@ func (a *Agent) runDetached(ctx Context, pc *preparedCall, sid string) (*shuttle
 	return a.awaitHandle(sid, h, "")
 }
 
-// awaitHandle waits up to the time limit for the call's result. A call still
+// awaitHandle waits up to the call's own limit for its result. A call still
 // running is put in the store, or kept there, and a handle note is returned.
 func (a *Agent) awaitHandle(sid string, h *detachedCall, id string) (*shuttle.Result, error) {
-	limit := time.NewTimer(a.detachAfter())
+	limit := time.NewTimer(h.limit)
 	defer limit.Stop()
 	select {
 	case o := <-h.res:
