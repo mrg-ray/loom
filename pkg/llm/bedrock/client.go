@@ -676,13 +676,24 @@ func (c *Client) convertMessages(messages []llmtypes.Message) (string, []map[str
 			}
 
 		case "tool":
+			var resultContent interface{} = msg.Content
+			if imgs := msg.ToolResultImages(); len(imgs) > 0 {
+				parts := []map[string]interface{}{{"type": "text", "text": msg.Content}}
+				for _, img := range imgs {
+					parts = append(parts, map[string]interface{}{
+						"type":   "image",
+						"source": map[string]interface{}{"type": "base64", "media_type": img.MediaType, "data": img.Data},
+					})
+				}
+				resultContent = parts
+			}
 			apiMessages = append(apiMessages, map[string]interface{}{
 				"role": "user",
 				"content": []map[string]interface{}{
 					{
 						"type":        "tool_result",
 						"tool_use_id": msg.ToolUseID,
-						"content":     msg.Content,
+						"content":     resultContent,
 					},
 				},
 			})

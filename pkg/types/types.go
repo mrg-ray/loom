@@ -60,6 +60,18 @@ type ImageContent struct {
 	Source ImageSource
 }
 
+// ToolResultImages returns the base64 image blocks of a tool row: the
+// pictures a provider sends inside its tool_result, after the row's text.
+func (m Message) ToolResultImages() []ImageSource {
+	var out []ImageSource
+	for _, b := range m.ContentBlocks {
+		if b.Type == "image" && b.Image != nil && b.Image.Source.Type == "base64" && b.Image.Source.Data != "" {
+			out = append(out, b.Image.Source)
+		}
+	}
+	return out
+}
+
 // ImageSource contains the actual image data.
 type ImageSource struct {
 	// Type is the source type ("base64" or "url")

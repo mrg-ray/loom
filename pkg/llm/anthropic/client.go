@@ -595,13 +595,22 @@ func (c *Client) convertMessages(messages []llmtypes.Message) ([]TextBlockParam,
 			// (Anthropic 400: "roles must alternate"). This also lets a
 			// tool_result and a following text sidecar (e.g. manage_skills's
 			// skill body) ride in one wire message with mixed content blocks.
-			apiMessages = appendUserOrCoalesce(apiMessages, []ContentBlock{
-				{
-					Type:      "tool_result",
-					ToolUseID: msg.ToolUseID,
-					Content:   msg.Content,
-				},
-			})
+			result := ContentBlock{
+				Type:      "tool_result",
+				ToolUseID: msg.ToolUseID,
+				Content:   msg.Content,
+			}
+			if imgs := msg.ToolResultImages(); len(imgs) > 0 {
+				result.Content = ""
+				result.Parts = []ContentBlock{{Type: "text", Text: msg.Content}}
+				for _, img := range imgs {
+					result.Parts = append(result.Parts, ContentBlock{
+						Type:   "image",
+						Source: &ImageSource{Type: "base64", MediaType: img.MediaType, Data: img.Data},
+					})
+				}
+			}
+			apiMessages = appendUserOrCoalesce(apiMessages, []ContentBlock{result})
 		}
 
 		// The message cache breakpoint: compile marks the last stable message

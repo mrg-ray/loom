@@ -15,9 +15,11 @@ package bedrock
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/document"
@@ -179,13 +181,25 @@ func (c *Client) convertMessagesToConverse(messages []llmtypes.Message, nameMap 
 				}
 			}
 
+			resultBlocks := []bedrocktypes.ToolResultContentBlock{toolResultContent}
+			for _, img := range msg.ToolResultImages() {
+				raw, err := base64.StdEncoding.DecodeString(img.Data)
+				if err != nil {
+					continue
+				}
+				resultBlocks = append(resultBlocks, &bedrocktypes.ToolResultContentBlockMemberImage{
+					Value: bedrocktypes.ImageBlock{
+						Format: bedrocktypes.ImageFormat(strings.TrimPrefix(img.MediaType, "image/")),
+						Source: &bedrocktypes.ImageSourceMemberBytes{Value: raw},
+					},
+				})
+			}
+
 			// Add to pending tool results (will be combined into one message)
 			pendingToolResults = append(pendingToolResults, &bedrocktypes.ContentBlockMemberToolResult{
 				Value: bedrocktypes.ToolResultBlock{
 					ToolUseId: aws.String(msg.ToolUseID),
-					Content: []bedrocktypes.ToolResultContentBlock{
-						toolResultContent,
-					},
+					Content:   resultBlocks,
 				},
 			})
 		}

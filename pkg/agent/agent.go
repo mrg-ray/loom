@@ -4735,12 +4735,13 @@ func (a *Agent) commitToolRow(ctx Context, session *Session, toolCall ToolCall, 
 
 	// Add tool result to conversation
 	if _, persisted := a.appendMessage(ctx, session, Message{
-		Role:       "tool",
-		Content:    formattedResult,
-		ToolUseID:  toolCall.ID, // Store ID for Bedrock/Anthropic format conversion
-		ToolResult: result,
-		AgentID:    a.GetID(), // Track which agent executed this tool
-		Timestamp:  time.Now(),
+		Role:          "tool",
+		Content:       formattedResult,
+		ContentBlocks: toolResultImageBlocks(result),
+		ToolUseID:     toolCall.ID, // Store ID for Bedrock/Anthropic format conversion
+		ToolResult:    result,
+		AgentID:       a.GetID(), // Track which agent executed this tool
+		Timestamp:     time.Now(),
 	}, false); !persisted {
 		st.rowNotPersisted = true
 	}

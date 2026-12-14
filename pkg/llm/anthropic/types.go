@@ -84,6 +84,9 @@ type ContentBlock struct {
 	ToolUseID string                 `json:"tool_use_id,omitempty"`
 	Content   string                 `json:"content,omitempty"`
 	Source    *ImageSource           `json:"source,omitempty"` // For image content blocks
+	// Parts is a tool_result's content as blocks (text and images); when set
+	// it is sent as "content" in place of the Content string.
+	Parts []ContentBlock `json:"-"`
 	// Extended thinking blocks: Thinking + Signature for type "thinking",
 	// Data for type "redacted_thinking". MarshalJSON keeps the thinking field
 	// present-but-empty on thinking blocks — the API 400s when it is absent
@@ -138,7 +141,9 @@ func (cb ContentBlock) MarshalJSON() ([]byte, error) {
 	if cb.CacheControl != nil {
 		m["cache_control"] = cb.CacheControl
 	}
-	if cb.Content != "" {
+	if len(cb.Parts) > 0 {
+		m["content"] = cb.Parts
+	} else if cb.Content != "" {
 		m["content"] = cb.Content
 	}
 	if cb.Source != nil {
