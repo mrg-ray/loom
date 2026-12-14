@@ -63,11 +63,12 @@ func TestVisionTool(t *testing.T) {
 		require.True(t, ok, "result.Data should be map[string]interface{}")
 		assert.Equal(t, imagePath, data["image_path"])
 		assert.Equal(t, "image/png", data["media_type"])
-		assert.True(t, data["vision_ready"].(bool))
+		assert.NotContains(t, data, "base64_data", "the image rides in Images, not in the text")
 
-		// Verify base64 data is valid
-		base64Data := data["base64_data"].(string)
-		decodedData, err := base64.StdEncoding.DecodeString(base64Data)
+		// The image itself is handed to the model
+		require.Len(t, result.Images, 1)
+		assert.Equal(t, "image/png", result.Images[0].MediaType)
+		decodedData, err := base64.StdEncoding.DecodeString(result.Images[0].Data)
 		require.NoError(t, err)
 		assert.Equal(t, pngData, decodedData)
 	})

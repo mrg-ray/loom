@@ -199,12 +199,11 @@ func (t *VisionTool) Execute(ctx context.Context, params map[string]interface{})
 		Data: map[string]interface{}{
 			"image_path":      cleanPath,
 			"media_type":      mediaType,
-			"base64_data":     base64Image,
 			"size_bytes":      info.Size(),
 			"question":        question,
-			"vision_ready":    true, // Flag to indicate this is vision data
 			"analysis_prompt": buildAnalysisPrompt(question),
 		},
+		Images: []shuttle.Image{{MediaType: mediaType, Data: base64Image}},
 		Metadata: map[string]interface{}{
 			"image_path": cleanPath,
 			"media_type": mediaType,

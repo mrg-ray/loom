@@ -94,6 +94,19 @@ type Result struct {
 	// content. Honored only when the agent has a ResourceAwaitHandler wired
 	// (agent.WithResourceAwait); otherwise the result passes through as-is.
 	AwaitResource *AwaitResource
+
+	// Images are pictures the model is to see with this result. The agent
+	// sends each as an image block inside the tool_result, next to the text
+	// rendered from Data, so the model sees the pixels in the same turn.
+	Images []Image
+}
+
+// Image is one picture a tool result hands to the model.
+type Image struct {
+	// MediaType is the MIME type: image/png, image/jpeg, image/gif, image/webp.
+	MediaType string
+	// Data is the image, base64-encoded.
+	Data string
 }
 
 // AwaitResource names the resource whose next terminal update carries the
