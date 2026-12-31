@@ -190,6 +190,30 @@ func (t *ShellExecuteTool) InputSchema() *shuttle.JSONSchema {
 	)
 }
 
+// Limit opts the shell into the agent's supervision of long calls (see
+// shuttle.Detachable): cancelling ctx kills the process tree, output is
+// bounded by max_output_bytes, and a supervised call runs no timer of its own.
+// The limit is the call's own: timeout_seconds, else DefaultShellTimeout.
+func (t *ShellExecuteTool) Limit(params map[string]interface{}) time.Duration {
+	return time.Duration(callTimeoutSeconds(params)) * time.Second
+}
+
+// callTimeoutSeconds is the call's timeout_seconds, clamped to [1,
+// MaxShellTimeout], else DefaultShellTimeout.
+func callTimeoutSeconds(params map[string]interface{}) int {
+	timeoutSeconds := DefaultShellTimeout
+	if ts, ok := params["timeout_seconds"].(float64); ok {
+		timeoutSeconds = int(ts)
+		if timeoutSeconds < 1 {
+			timeoutSeconds = 1
+		}
+		if timeoutSeconds > MaxShellTimeout {
+			timeoutSeconds = MaxShellTimeout
+		}
+	}
+	return timeoutSeconds
+}
+
 func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interface{}) (*shuttle.Result, error) {
 	start := time.Now()
 
@@ -264,16 +288,10 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 		workingDir = opt.WorkingDir
 	}
 
-	timeoutSeconds := DefaultShellTimeout
-	if ts, ok := params["timeout_seconds"].(float64); ok {
-		timeoutSeconds = int(ts)
-		if timeoutSeconds < 1 {
-			timeoutSeconds = 1
-		}
-		if timeoutSeconds > MaxShellTimeout {
-			timeoutSeconds = MaxShellTimeout
-		}
-	}
+	timeoutSeconds := callTimeoutSeconds(params)
+	// A supervised call runs no clock of its own: the agent holds the only
+	// one, at Limit, and stops the command by cancelling ctx.
+	supervised := shuttle.Detached(ctx)
 
 	shellType := "default"
 	if st, ok := params["shell"].(string); ok && st != "" {
@@ -416,7 +434,11 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 		env, dropped := t.jail.BaseEnv(jailOpt.WorkingDir, sessionVars, envVars)
 		jailEnvDropped = dropped
 		grant := shellpolicy.MergeGrants(shuttle.AdmissionGrantsFromContext(ctx))
-		spec := t.jail.Spec(command, jailOpt, grant, env, time.Duration(timeoutSeconds)*time.Second)
+		jailTimeout := time.Duration(timeoutSeconds) * time.Second
+		if supervised {
+			jailTimeout = 0
+		}
+		spec := t.jail.Spec(command, jailOpt, grant, env, jailTimeout)
 		c, err := t.jail.Command(spec)
 		if err != nil {
 			return &shuttle.Result{
@@ -609,9 +631,14 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 	// Wait for completion, timeout, cancellation or output overflow.
 	var waitErr error
 	timedOut := false
+	stopped := false // the agent stopped a supervised call: not a timeout
 
-	timer := time.NewTimer(time.Duration(timeoutSeconds) * time.Second)
-	defer timer.Stop()
+	var timerC <-chan time.Time
+	if !supervised {
+		timer := time.NewTimer(time.Duration(timeoutSeconds) * time.Second)
+		defer timer.Stop()
+		timerC = timer.C
+	}
 
 	// stop kills the whole process group, then waits briefly for the exit
 	// status and the output streams. It never blocks for long: a process that
@@ -651,12 +678,13 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 	select {
 	case waitErr = <-waitDone:
 		// Command completed — scanners already finished above
-	case <-timer.C:
+	case <-timerC:
 		timedOut = true
 		stop()
 	case <-ctx.Done():
 		// Parent context cancelled
 		timedOut = true
+		stopped = supervised
 		stop()
 	case <-overflow:
 		stop()
@@ -746,21 +774,25 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 
 	// Handle timeout
 	if timedOut {
+		failure := &shuttle.Error{
+			Code:       "TIMEOUT",
+			Message:    fmt.Sprintf("Command execution timeout after %d seconds", timeoutSeconds),
+			Suggestion: "Increase timeout_seconds or optimize the command",
+			Retryable:  false,
+		}
+		if stopped {
+			failure = &shuttle.Error{Code: "STOPPED", Message: "Command stopped on request"}
+		}
 		return &shuttle.Result{
 			Success: false,
-			Error: &shuttle.Error{
-				Code:       "TIMEOUT",
-				Message:    fmt.Sprintf("Command execution timeout after %d seconds", timeoutSeconds),
-				Suggestion: "Increase timeout_seconds or optimize the command",
-				Retryable:  false,
-			},
+			Error:   failure,
 			Data: map[string]interface{}{
 				"stdout":      stdout,
 				"stderr":      stderr,
 				"exit_code":   -1,
 				"shell":       actualShellType,
 				"working_dir": cleanWorkingDir,
-				"timed_out":   true,
+				"timed_out":   !stopped,
 				"jail":        jailData(jailResult),
 			},
 			ExecutionTimeMs: time.Since(start).Milliseconds(),

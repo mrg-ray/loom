@@ -1000,6 +1000,9 @@ func (a *Agent) advertisedTools(session *Session) []shuttle.Tool {
 
 	out = a.applySkillExcludedTools(out, session)
 	out = a.applyPermissionToolFilter(out)
+	if open := a.handles.open(sessionID); len(open) > 0 {
+		out = append(out, runningCallTool{open: open})
+	}
 
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Name() < out[j].Name()
@@ -3263,6 +3266,9 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 
 	session := ctx.Session()
 
+	// However the turn ends, a handle still open starts its grace period.
+	defer a.handles.arm(session.ID, nil, a.detachGrace())
+
 	// folds records the folds this turn committed, by the in-loop fold or by a
 	// relief pass, and its unusable fold replies; a turn that ends with a
 	// response reports them in Response.Metadata[MetadataAutoCompaction].
@@ -4189,6 +4195,8 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 			batchIDCount:       batchIDCount,
 		}
 
+		// A reply that does not act on an open handle starts its grace period.
+		a.handles.arm(session.ID, answeredHandles(llmResp.ToolCalls), a.detachGrace())
 		a.dispatchBatch(ctx, session, llmResp.ToolCalls, st)
 
 		// Drain buffered text_body sidecars from this batch AFTER every
@@ -4488,7 +4496,10 @@ func (a *Agent) prepareCall(ctx Context, session *Session, toolCall ToolCall, i 
 
 	// Deduplication: compute canonical key from tool name + sorted JSON input
 	dedupKey := toolCall.Name + "|" + canonicalJSON(toolCall.Input)
-	if cachedResult, ok := st.turnDedup[dedupKey]; ok {
+	if toolCall.Name == runningCallName {
+		dedupKey = "" // every wait or kill acts on the handle as it is now
+	}
+	if cachedResult, ok := st.turnDedup[dedupKey]; ok && dedupKey != "" {
 		a.appendMessage(ctx, session, Message{
 			Role:       "tool",
 			Content:    a.formatToolResult(ctx, session.ID, toolCall.Name, cachedResult, nil) + "\n(deduplicated — reused result from identical call in this turn)",
@@ -4620,6 +4631,12 @@ func (a *Agent) runCall(ctx Context, pc *preparedCall, sessionID string) (*shutt
 	callCtx := ctx
 	if !pc.noProjection {
 		callCtx = withAdvertisedProjection(ctx, pc.projection)
+	}
+	if pc.call.Name == runningCallName {
+		return a.runRunningCall(sessionID, pc.call.Input)
+	}
+	if limit := a.callLimit(pc.call.Name, pc.call.Input); limit > 0 {
+		return a.runDetached(callCtx, pc, sessionID, limit)
 	}
 	return a.runTool(callCtx, pc.call.Name, pc.call.Input, sessionID)
 }

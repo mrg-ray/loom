@@ -17,6 +17,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -788,6 +790,7 @@ func (a *Agent) chatWithStreaming(ctx Context, client LLMProvider, messages []Me
 	// first 429 straight up the stack and killed the conversation. Buffered
 	// state resets per attempt so a retried stream never duplicates tokens.
 	patience := a.newThrottlePatience()
+	connectRetries := 0
 	var resp *LLMResponse
 	for {
 		patience.beginAttempt()
@@ -805,6 +808,23 @@ func (a *Agent) chatWithStreaming(ctx Context, client LLMProvider, messages []Me
 		if isRetryableThrottle(err) {
 			if waitErr := a.absorbThrottle(ctx, &patience, err); waitErr != nil {
 				return nil, waitErr
+			}
+			continue
+		}
+		// A connection that failed before anything of the answer arrived —
+		// a TLS handshake that timed out, a reset, a refused dial — sent
+		// nothing to the screen, so sending again duplicates nothing. A
+		// network blip must not end the conversation.
+		if connectRetries < len(connectRetryDelays) && buffer.Len() == 0 && tokenCount == 0 &&
+			len(toolInputCalls) == 0 && ctx.Err() == nil && isConnectFailure(err) {
+			delay := connectRetryDelays[connectRetries]
+			connectRetries++
+			zap.L().Warn("llm connection failed before the answer began, retrying",
+				zap.Int("attempt", connectRetries), zap.Duration("delay", delay), zap.Error(err))
+			select {
+			case <-ctx.Done():
+				return nil, err
+			case <-time.After(delay):
 			}
 			continue
 		}
@@ -853,4 +873,33 @@ func (a *Agent) estimateReservation(messages []Message) int64 {
 		est = 1
 	}
 	return est
+}
+
+// connectRetryDelays are the waits before each new attempt when a streamed
+// call's connection fails before its answer begins: about half a minute in
+// all, which a passing network or gateway fault is over within.
+var connectRetryDelays = []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second}
+
+// isConnectFailure reports whether err is the connection to the model
+// failing — a dial, a DNS lookup, a TLS handshake, a reset or a close before
+// the response — as opposed to the model answering with an error, the call's
+// own deadline, or the caller ending it.
+func isConnectFailure(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "Client.Timeout exceeded") {
+		// The whole call's limit: the model was reached and took too long.
+		return false
+	}
+	if strings.Contains(msg, "TLS handshake timeout") {
+		return true
+	}
+	var opErr *net.OpError
+	var dnsErr *net.DNSError
+	if errors.As(err, &opErr) || errors.As(err, &dnsErr) {
+		return true
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
